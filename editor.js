@@ -122,7 +122,7 @@ function layout() {
     const availW = wrap.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
     const availH = Math.min(
       wrap.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom),
-                            window.innerHeight * FIT_MAX_VH);
+      window.innerHeight * FIT_MAX_VH);
     viewScale = Math.min(availW / imgCanvas.width, availH / imgCanvas.height, 1);
   } else {
     viewScale = Number(zoom) / (window.devicePixelRatio || 1);
@@ -379,6 +379,8 @@ function inpaint(b) {
 }
 
 // ============================================================ in-place editor
+// এখানেই মূল পরিবর্তন: OCR টেক্সটের মুছার বক্স আর নতুন লেখার সাইজ অনুযায়ী বাড়বে না।
+// ফলে মোবাইল ব্রাউজারের মতো ডান পাশে লেখা কেটে যাবে, পিল বড় হবে না।
 function layoutFor(ed, text) {
   if (ed.kind === "manual") {
     const { x1, y1, x2, y2 } = ed.box, w = x2 - x1, h = y2 - y1;
@@ -388,10 +390,10 @@ function layoutFor(ed, text) {
     return { size, drawX: x1 + textPad(h), baseline: Math.round(y1 + (h + cap) / 2), erase: ed.box };
   }
   const { size, drawX, baseline } = ed.m;
-  let box = ed.ink;
-  if (text) box = union(box, inkBox(text, size, drawX, baseline));
-  const pad = Math.max(2, Math.round(size * 0.15));
-  const erase = clampBox({ x1: box.x1 - pad, y1: box.y1 - pad, x2: box.x2 + pad, y2: box.y2 + pad });
+  const box = ed.ink; // আগের লেখার জায়গা, নতুন লেখা অনুযায়ী বাড়বে না
+  const padX = Math.max(2, Math.round(size * 0.08));
+  const padY = Math.max(3, Math.round(size * 0.25)); // descender (g, p, y) কাটা যাবে না
+  const erase = clampBox({ x1: box.x1 - padX, y1: box.y1 - padY, x2: box.x2 + padX, y2: box.y2 + padY });
   return { size, drawX, baseline, erase };
 }
 
@@ -460,11 +462,11 @@ function positionEditor() {
   });
   Object.assign(edit.el.style, {
     top: (L.baseline - fa - e.y1) * s + "px",
-                width: (e.x2 - e.x1) * s + "px",
-                height: (fa + fd) * s + "px",
-                lineHeight: (fa + fd) * s + "px",
-                fontSize: L.size * s + "px",
-                paddingLeft: Math.max(0, L.drawX - e.x1) * s + "px"
+    width: (e.x2 - e.x1) * s + "px",
+    height: (fa + fd) * s + "px",
+    lineHeight: (fa + fd) * s + "px",
+    fontSize: L.size * s + "px",
+    paddingLeft: Math.max(0, L.drawX - e.x1) * s + "px"
   });
 }
 
@@ -509,6 +511,7 @@ function applyEdit(ed, text) {
     imgCtx.globalAlpha = 1;
     imgCtx.globalCompositeOperation = "source-over";
     imgCtx.beginPath();
+    // ক্লিপ রেক্ট: নতুন লেখা এই বক্সের বাইরে গেলে কেটে যাবে (মোবাইলের মতো)
     imgCtx.rect(L.erase.x1, L.erase.y1, L.erase.x2 - L.erase.x1, L.erase.y2 - L.erase.y1);
     imgCtx.clip();
     imgCtx.font = fontFor(L.size);
@@ -522,8 +525,9 @@ function applyEdit(ed, text) {
   if (ed.kind === "ocr") segments = segments.filter((s) => s !== ed.seg);
   else segments = segments.filter((s) => overlap(segBox(s), ed.box) < 0.5);
   if (text) {
-    const ink = inkBox(text, L.size, L.drawX, L.baseline);
-    segments.push({ x0: ink.x1, y0: ink.y1, x1: ink.x2, y1: ink.y2, text,
+    // নতুন সেগমেন্টের বক্সও আগের বক্সেই থাকবে, যাতে বারবার এডিট করলেও বক্স বড় না হয়
+    const box = ed.kind === "ocr" ? ed.ink : ed.box;
+    segments.push({ x0: box.x1, y0: box.y1, x1: box.x2, y1: box.y2, text,
       m: { size: L.size, drawX: L.drawX, baseline: L.baseline } });
   }
   selection = null;
@@ -531,7 +535,7 @@ function applyEdit(ed, text) {
   setStatus((text ? "Applied." : "Text erased.") + " Click Download to save (Ctrl+Z to undo).");
 }
 
-// ============================================================ OCR (Tesseract.js, bundled in lib/)
+// ============================================================ OCR (Tesseract.js)
 function getOcrWorker() {
   if (!ocrWorkerP) {
     if (typeof Tesseract === "undefined") {
