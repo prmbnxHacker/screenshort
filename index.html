@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Screen Capture URL Editor</title>
+<style>
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: #2b2b2b; color: #eee;
+  font: 13px "Segoe UI", Arial, sans-serif; }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+  
+  #bar { flex: none; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  padding: 8px 10px; background: #1e1e1e; border-bottom: 1px solid #111;
+  box-shadow: 0 1px 4px rgba(0,0,0,.4); z-index: 2; }
+  #bar button { padding: 6px 12px; cursor: pointer; background: #3a3a3a; color: #eee;
+  border: 1px solid #555; border-radius: 4px; }
+  #bar button:hover { background: #474747; }
+  #bar button:disabled { opacity: .5; cursor: default; }
+  #bar input[type=number], #bar select { background: #2b2b2b; color: #eee; border: 1px solid #555;
+  border-radius: 3px; padding: 3px; }
+  #bar .sep { width: 1px; align-self: stretch; background: #444; }
+  #ocrStatus { color: #8ab4f8; white-space: nowrap; }
+  #ocrStatus.busy::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 6px;
+  border: 2px solid #8ab4f8; border-right-color: transparent; border-radius: 50%;
+  vertical-align: -1px; animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #status { flex: 1; min-width: 120px; color: #aaa; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; text-align: right; }
+  
+  #wrap { flex: 1; min-height: 0; overflow: auto; display: flex; padding: 16px; }
+  #stage { position: relative; margin: auto; flex: none; box-shadow: 0 0 12px rgba(0,0,0,.6); }
+  #stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #overlay { cursor: crosshair; }
+  
+  #hint { margin: auto; color: #aaa; font-size: 18px; text-align: center; line-height: 1.6; pointer-events: none; }
+  #hint h2 { color: #fff; margin-bottom: 10px; }
+  #hint kbd { background: #444; padding: 2px 6px; border-radius: 4px; font-family: monospace; }
+  
+  .editBox { position: absolute; z-index: 3; outline: 2px solid #1a73e8; }
+  .editBox.dark { outline-color: #8ab4f8; }
+  .editBox input { position: absolute; left: 0; margin: 0; border: 0; padding: 0; outline: none;
+    background: transparent; min-width: 100%;
+    font-family: "Segoe UI", Arial, "Helvetica Neue", sans-serif; }
+    .editBox input::placeholder { color: #80868b; }
+    .editBox.dark input::placeholder { color: #9aa0a6; }
+      #open { padding: 6px 12px; background: #0f6e5c; border-radius: 4px; cursor: pointer; font-weight: bold; }
+  @media (max-width: 700px) {
+    body { height: 100dvh; }
+    #bar { flex-wrap: nowrap; overflow-x: auto; white-space: nowrap; }
+    #bar > * { flex: none; }
+    #bar button, #open { padding: 10px 12px; }
+    #status { flex: none; }
+    #wrap { padding: 8px; }
+  }
+</style>
+    </head>
+    <body>
+    <div id="bar">
+    <label id="open">Open image<input id="file" type="file" accept="image/*" hidden></label>
+    <label title="On a phone: turn on to drag a box instead of scrolling"><input id="selectMode" type="checkbox"> Select area</label>
+    <span class="sep"></span>
+    <label title="Display size only; the saved image is always full resolution">Zoom
+    <select id="zoom">
+    <option value="fit" selected>Fit</option>
+    <option value="1">100%</option>
+    <option value="1.5">150%</option>
+    <option value="2">200%</option>
+    </select>
+    </label>
+    <label title="Outline every piece of text found by OCR"><input id="showBoxes" type="checkbox"> Show text boxes</label>
+    <label title="Manual boxes only: shrink the new text if it is wider than the box"><input id="fit" type="checkbox" checked> Shrink to fit</label>
+    <button id="rescan" title="Run text detection again on the current image">Re-scan Text</button>
+    <span id="ocrStatus"></span>
+    <span class="sep"></span>
+    <button id="crop" title="Drag a box, then crop the image to it">Crop to Selection</button>
+    <label title="Pixels to remove from the top / bottom edge">Trim top <input id="trimTop" type="number" value="0" min="0" style="width:55px"></label>
+    <label>bottom <input id="trimBottom" type="number" value="0" min="0" style="width:55px"></label>
+    <button id="trim">Trim</button>
+    <span class="sep"></span>
+    <button id="undo" title="Ctrl+Z">Undo</button>
+    <button id="download">Download</button>
+    <span id="status"></span>
+    </div>
+    <div id="wrap">
+    <div id="hint">
+    <h2>Open your screenshot</h2>
+    <p>On a phone, tap <b>Open image</b>.</p>
+    <p>Take a screenshot using <b>Win + Shift + S</b> (or any tool).</p>
+    <p>Then press <kbd>Ctrl</kbd> + <kbd>V</kbd> here, or drag & drop an image file.</p>
+    </div>
+    <div id="stage" hidden>
+    <canvas id="image"></canvas>
+    <canvas id="overlay"></canvas>
+    </div>
+    </div>
+    <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+    <script src="editor.js"></script>
+    </body>
+    </html>
