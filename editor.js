@@ -11,11 +11,10 @@ const MIN_SEL = 4;
 const HIT_SLOP = 24;          
 const SOLID_TOLERANCE = 30;   
 const SOLID_FRACTION = 0.7;   
-const OCR_MIN_CONF = 30;      
-const OCR_WHITELIST = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_/:?=&%# "; 
-const OCR_TILE = 24;          
-const OCR_TOP = 0.15;         
-const OCR_TOP_MIN = 160;
+const OCR_MIN_CONF = 20;      
+const OCR_WHITELIST = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_/:?=&%# ";
+const OCR_TOP = 0.22;         
+const OCR_TOP_MIN = 220;
 
 // ============================================================ state
 const $ = (id) => document.getElementById(id);
@@ -200,7 +199,7 @@ function segmentAt(pt) {
   return bestD * viewScale <= HIT_SLOP ? best : null;
 }
 
-// ============================================================ mouse
+// ============================================================ mouse / touch
 ovCanvas.addEventListener("pointerdown", (e) => {
   if (e.button !== 0 || !capturedDataUrl) return;
   e.preventDefault();
@@ -378,27 +377,117 @@ function inpaint(b) {
   return a.color;
 }
 
+// ============================================================ pill clip boundary detection (mobile Chrome exact match)
+function findClipRight(seg, size) {
+  const box = segBox(seg);
+  const W = imgCanvas.width, H = imgCanvas.height;
+  const regY = Math.max(0, Math.floor(box.y1 - size * 3));
+  const regH = Math.min(H - regY, Math.ceil(size * 6));
+  if (regH < 12 || W < 12) return box.x2 + 1;
+
+  const regData = imgCtx.getImageData(0, regY, W, regH).data;
+  const px = (x, y) => {
+    const ix = clamp(Math.round(x), 0, W - 1);
+    const iy = clamp(Math.round(y), regY, regY + regH - 1) - regY;
+    const i = (iy * W + ix) * 4;
+    return [regData[i], regData[i + 1], regData[i + 2]];
+  };
+
+  const bgHex = analyzeBackground(clampBox({
+    x1: box.x1 - 2, y1: box.y1 - 2, x2: box.x2 + 2, y2: box.y2 + 2
+  })).color;
+  const [br, bg, bb] = [1, 3, 5].map(i => parseInt(bgHex.slice(i, i + 2), 16));
+  const diff = (r, g, b) => Math.abs(r - br) + Math.abs(g - bg) + Math.abs(b - bb);
+
+  const midY = Math.round((box.y1 + box.y2) / 2);
+  let sampleX = Math.min(W - 1, Math.round(box.x2 + size * 1.2));
+  if (diff(...px(sampleX, midY)) > SOLID_TOLERANCE * 2) {
+    sampleX = Math.max(0, Math.round(box.x1 - size * 0.8));
+  }
+
+  const maxScanY = Math.round(size * 3.2);
+  let pillTop = midY, pillBottom = midY;
+  for (let y = midY; y >= Math.max(regY, midY - maxScanY); y--) {
+    if (diff(...px(sampleX, y)) <= SOLID_TOLERANCE * 1.8) pillTop = y;
+    else break;
+  }
+  for (let y = midY; y <= Math.min(regY + regH - 1, midY + maxScanY); y++) {
+    if (diff(...px(sampleX, y)) <= SOLID_TOLERANCE * 1.8) pillBottom = y;
+    else break;
+  }
+  const pillH = pillBottom - pillTop;
+  const isPill = pillH >= size * 1.5 && pillH <= size * 4.5;
+
+  let containerRight = null;
+  if (isPill) {
+    const yScan = Math.min(pillBottom - 2, pillTop + Math.max(4, Math.round(pillH * 0.12)));
+    let pillRight = Math.round(box.x2);
+    for (let x = Math.round(box.x1); x < Math.min(W, box.x2 + size * 8); x++) {
+      if (diff(...px(x, yScan)) <= SOLID_TOLERANCE * 2.0) {
+        pillRight = x;
+      } else {
+        break;
+      }
+    }
+    if (pillRight > box.x2 + size * 0.5) {
+      // Mobile Chrome leaves ~48dp (≈1.3× pill height) on the right for the action button area
+      containerRight = pillRight - Math.round(pillH * 1.3);
+    }
+  }
+
+  // Scan the text band to find the true rightmost ink pixel (catches half-cut 'a', 'c', 't')
+  const yLo = Math.max(regY, Math.floor(box.y1 - size * 0.15));
+  const yHi = Math.min(regY + regH - 1, Math.ceil(box.y2 + size * 0.15));
+  let inkMax = box.x1;
+  const scanEnd = Math.min(W - 1, Math.round((containerRight !== null ? containerRight : box.x2 + size * 3) + size * 1.5));
+  for (let x = Math.max(0, Math.floor(box.x1)); x <= scanEnd; x++) {
+    for (let y = yLo; y <= yHi; y++) {
+      const [r, g, b] = px(x, y);
+      if (diff(r, g, b) > 55) {
+        if (x > inkMax) inkMax = x;
+        break;
+      }
+    }
+  }
+
+  let clipRight;
+  if (containerRight !== null) {
+    if (Math.abs(inkMax - containerRight) <= size * 0.9) {
+      clipRight = inkMax + 1;
+    } else {
+      clipRight = Math.round(containerRight);
+    }
+  } else {
+    clipRight = inkMax + 1;
+  }
+  return clamp(clipRight, box.x1 + 2, W - 1);
+}
+
 // ============================================================ in-place editor
-// এখানেই মূল পরিবর্তন: OCR টেক্সটের মুছার বক্স আর নতুন লেখার সাইজ অনুযায়ী বাড়বে না।
-// ফলে মোবাইল ব্রাউজারের মতো ডান পাশে লেখা কেটে যাবে, পিল বড় হবে না।
 function layoutFor(ed, text) {
   if (ed.kind === "manual") {
     const { x1, y1, x2, y2 } = ed.box, w = x2 - x1, h = y2 - y1;
     const size = fitFontSize(text, w, h);
     measureCtx.font = fontFor(size);
     const cap = measureCtx.measureText("H").actualBoundingBoxAscent;
-    return { size, drawX: x1 + textPad(h), baseline: Math.round(y1 + (h + cap) / 2), erase: ed.box };
+    return { size, drawX: x1 + textPad(h), baseline: Math.round(y1 + (h + cap) / 2), erase: ed.box, clipRight: x2 };
   }
   const { size, drawX, baseline } = ed.m;
-  const box = ed.ink; // আগের লেখার জায়গা, নতুন লেখা অনুযায়ী বাড়বে না
+  const box = ed.ink;
   const padX = Math.max(2, Math.round(size * 0.08));
-  const padY = Math.max(3, Math.round(size * 0.25)); // descender (g, p, y) কাটা যাবে না
-  const erase = clampBox({ x1: box.x1 - padX, y1: box.y1 - padY, x2: box.x2 + padX, y2: box.y2 + padY });
-  return { size, drawX, baseline, erase };
+  const padY = Math.max(3, Math.round(size * 0.25));
+  const clipRight = ed.clipRight || box.x2;
+  const eraseRight = clamp(clipRight + padX, clipRight + 1, imgCanvas.width);
+  const erase = clampBox({ x1: box.x1 - padX, y1: box.y1 - padY, x2: eraseRight, y2: box.y2 + padY });
+  return { size, drawX, baseline, erase, clipRight };
 }
 
 function openOcrEdit(seg) {
-  startEdit({ kind: "ocr", seg, m: seg.m || deriveMetrics(seg), ink: segBox(seg), initial: seg.text });
+  const m = seg.m || deriveMetrics(seg);
+  const ink = segBox(seg);
+  const clipRight = findClipRight(seg, m.size);
+  ink.x2 = clipRight;
+  startEdit({ kind: "ocr", seg, m, ink, clipRight, initial: seg.text });
 }
 
 function openManualEdit(box) {
@@ -435,15 +524,15 @@ function startEdit(ed) {
     if (edit === ed && document.hasFocus() && document.activeElement !== el) commitEdit();
   }, 0));
     
-    ed.boxEl = box;
-    ed.el = el;
-    edit = ed;
-    stage.appendChild(box);
-    positionEditor();
-    el.focus();
-    el.select();
-    drawOverlay();
-    setStatus(ed.kind === "manual"
+  ed.boxEl = box;
+  ed.el = el;
+  edit = ed;
+  stage.appendChild(box);
+  positionEditor();
+  el.focus();
+  el.select();
+  drawOverlay();
+  setStatus(ed.kind === "manual"
     ? "Type the new text and press Enter (Esc to cancel, or click Crop to Selection)."
     : "Edit the text and press Enter or click outside (Esc to cancel, empty = erase).");
 }
@@ -456,13 +545,16 @@ function positionEditor() {
   const fm = measureCtx.measureText("Hg");
   const fa = fm.fontBoundingBoxAscent || L.size * 0.92;
   const fd = fm.fontBoundingBoxDescent || L.size * 0.23;
+  const right = L.clipRight || e.x2;
+  const widthImg = Math.max(1, right - e.x1);
   Object.assign(edit.boxEl.style, {
     left: e.x1 * s + "px", top: e.y1 * s + "px",
-    width: (e.x2 - e.x1) * s + "px", height: (e.y2 - e.y1) * s + "px"
+    width: widthImg * s + "px", height: (e.y2 - e.y1) * s + "px",
+    overflow: "hidden"
   });
   Object.assign(edit.el.style, {
     top: (L.baseline - fa - e.y1) * s + "px",
-    width: (e.x2 - e.x1) * s + "px",
+    width: widthImg * s + "px",
     height: (fa + fd) * s + "px",
     lineHeight: (fa + fd) * s + "px",
     fontSize: L.size * s + "px",
@@ -511,8 +603,8 @@ function applyEdit(ed, text) {
     imgCtx.globalAlpha = 1;
     imgCtx.globalCompositeOperation = "source-over";
     imgCtx.beginPath();
-    // ক্লিপ রেক্ট: নতুন লেখা এই বক্সের বাইরে গেলে কেটে যাবে (মোবাইলের মতো)
-    imgCtx.rect(L.erase.x1, L.erase.y1, L.erase.x2 - L.erase.x1, L.erase.y2 - L.erase.y1);
+    const clipRight = L.clipRight || L.erase.x2;
+    imgCtx.rect(L.erase.x1, L.erase.y1, Math.max(1, clipRight - L.erase.x1), L.erase.y2 - L.erase.y1);
     imgCtx.clip();
     imgCtx.font = fontFor(L.size);
     imgCtx.textAlign = "left";
@@ -525,10 +617,21 @@ function applyEdit(ed, text) {
   if (ed.kind === "ocr") segments = segments.filter((s) => s !== ed.seg);
   else segments = segments.filter((s) => overlap(segBox(s), ed.box) < 0.5);
   if (text) {
-    // নতুন সেগমেন্টের বক্সও আগের বক্সেই থাকবে, যাতে বারবার এডিট করলেও বক্স বড় না হয়
-    const box = ed.kind === "ocr" ? ed.ink : ed.box;
-    segments.push({ x0: box.x1, y0: box.y1, x1: box.x2, y1: box.y2, text,
-      m: { size: L.size, drawX: L.drawX, baseline: L.baseline } });
+    if (ed.kind === "ocr") {
+      segments.push({
+        x0: ed.ink.x1, y0: ed.ink.y1,
+        x1: L.clipRight, y1: ed.ink.y2,
+        text,
+        m: { size: L.size, drawX: L.drawX, baseline: L.baseline }
+      });
+    } else {
+      segments.push({
+        x0: ed.box.x1, y0: ed.box.y1,
+        x1: ed.box.x2, y1: ed.box.y2,
+        text,
+        m: { size: L.size, drawX: L.drawX, baseline: L.baseline }
+      });
+    }
   }
   selection = null;
   drawOverlay();
@@ -543,8 +646,8 @@ function getOcrWorker() {
     }
     ocrWorkerP = (async () => {
       const worker = await Tesseract.createWorker("eng", Tesseract.OEM.LSTM_ONLY, {
-                                                          logger: onOcrLog,
-                                                  errorHandler: (err) => console.error("[ocr]", err)
+        logger: onOcrLog,
+        errorHandler: (err) => console.error("[ocr]", err)
       });
       await worker.setParameters({
         tessedit_pageseg_mode: Tesseract.PSM.SPARSE_TEXT,
@@ -567,45 +670,54 @@ function onOcrLog(m) {
   }
 }
 
+function boxBlurGray(gray, w, h, r) {
+  const tmp = new Float32Array(w * h), out = new Float32Array(w * h);
+  const win = 2 * r + 1;
+  for (let y = 0; y < h; y++) {
+    let sum = 0;
+    const row = y * w;
+    for (let x = -r; x <= r; x++) sum += gray[row + clamp(x, 0, w - 1)];
+    for (let x = 0; x < w; x++) {
+      tmp[row + x] = sum / win;
+      sum += gray[row + clamp(x + r + 1, 0, w - 1)] - gray[row + clamp(x - r, 0, w - 1)];
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    let sum = 0;
+    for (let y = -r; y <= r; y++) sum += tmp[clamp(y, 0, h - 1) * w + x];
+    for (let y = 0; y < h; y++) {
+      out[y * w + x] = sum / win;
+      sum += tmp[clamp(y + r + 1, 0, h - 1) * w + x] - tmp[clamp(y - r, 0, h - 1) * w + x];
+    }
+  }
+  return out;
+}
+
 function ocrInput(r, scale) {
   const src = imgCtx.getImageData(r.x, r.y, r.w, r.h).data;
-  const n = r.w * r.h, gray = new Uint8ClampedArray(n);
-  for (let i = 0, p = 0; i < n; i++, p += 4) gray[i] = 0.299 * src[p] + 0.587 * src[p + 1] + 0.114 * src[p + 2];
-  
-  const tw = Math.ceil(r.w / OCR_TILE), th = Math.ceil(r.h / OCR_TILE);
-  const med = new Float32Array(tw * th), hist = new Uint32Array(256);
-  for (let ty = 0; ty < th; ty++) {
-    for (let tx = 0; tx < tw; tx++) {
-      hist.fill(0);
-      let cnt = 0;
-      const xe = Math.min(r.w, (tx + 1) * OCR_TILE), ye = Math.min(r.h, (ty + 1) * OCR_TILE);
-      for (let y = ty * OCR_TILE; y < ye; y++) {
-        for (let x = tx * OCR_TILE; x < xe; x++, cnt++) hist[gray[y * r.w + x]]++;
-      }
-      let acc = 0, v = 0;
-      while (v < 255 && (acc += hist[v]) < cnt / 2) v++;
-      med[ty * tw + tx] = v;
-    }
-  }
-  const medAt = (tx, ty) => med[clamp(ty, 0, th - 1) * tw + clamp(tx, 0, tw - 1)];
+  const n = r.w * r.h, gray = new Uint8Array(n);
+  for (let i = 0, p = 0; i < n; i++, p += 4) gray[i] = (0.299 * src[p] + 0.587 * src[p + 1] + 0.114 * src[p + 2]) | 0;
+
+  const rad = Math.max(8, Math.round(Math.min(r.w, r.h) * 0.012));
+  const localMean = boxBlurGray(gray, r.w, r.h, rad);
+
   const out = new ImageData(r.w, r.h), d = out.data;
-  for (let y = 0; y < r.h; y++) {
-    const fy = y / OCR_TILE - 0.5, ty = Math.floor(fy), wy = fy - ty;
-    for (let x = 0; x < r.w; x++) {
-      const fx = x / OCR_TILE - 0.5, tx = Math.floor(fx), wx = fx - tx;
-      const bgLevel = (medAt(tx, ty) * (1 - wx) + medAt(tx + 1, ty) * wx) * (1 - wy)
-      + (medAt(tx, ty + 1) * (1 - wx) + medAt(tx + 1, ty + 1) * wx) * wy;
-      let g = gray[y * r.w + x];
-      if (bgLevel < 128) g = 255 - g;
-      const p = (y * r.w + x) * 4;
-      d[p] = d[p + 1] = d[p + 2] = g;
-      d[p + 3] = 255;
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    const g = gray[i], m = localMean[i];
+    let v;
+    if (m < 128) {
+      v = g > m + 18 ? 0 : 255;
+    } else {
+      v = g < m - 18 ? 0 : 255;
     }
+    d[p] = d[p + 1] = d[p + 2] = v;
+    d[p + 3] = 255;
   }
+
   const c = document.createElement("canvas");
   c.width = r.w; c.height = r.h;
   c.getContext("2d").putImageData(out, 0, 0);
-  if (scale === 1) return c;
+  if (scale <= 1.01) return c;
   const big = document.createElement("canvas");
   big.width = Math.round(r.w * scale); big.height = Math.round(r.h * scale);
   const bctx = big.getContext("2d");
@@ -616,15 +728,28 @@ function ocrInput(r, scale) {
 
 const isNumberOnly = (t) => !/[\p{L}.]/u.test(t);
 const isSymbolJunk = (t) => t.length <= 3 && (t.match(/[\p{L}\p{N}]/gu) || []).length <= 1 &&
-/[^\p{L}\p{N}\s]/u.test(t);
-const isIconShaped = (w) => w.text.length <= 3 && (w.x2 - w.x1) <= (w.y2 - w.y1) * 1.5;
-const isJunkWord = (w) => isNumberOnly(w.text) || isSymbolJunk(w.text) || isIconShaped(w);
+  /[^\p{L}\p{N}\s]/u.test(t);
+const isJunkWord = (w) => {
+  const t = w.text;
+  if (isNumberOnly(t) && t.length <= 4) return true;
+  if (isSymbolJunk(t)) return true;
+  return false;
+};
+
+const hasLetters = (t) => /[\p{L}]/u.test(t);
 
 const isUrlLike = (t) =>
-/(^|[\s/])[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}(?=$|[\s/:?#])/i.test(t) ||
-/^[a-z][a-z0-9+.-]*:\/\//i.test(t) ||
-/^localhost\b/i.test(t) ||
-/^\d{1,3}(\.\d{1,3}){3}\b/.test(t);
+  /(^|[\s/])[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}(?=$|[\s/:?#])/i.test(t) ||
+  /^[a-z][a-z0-9+.-]*:\/\//i.test(t) ||
+  /^localhost\b/i.test(t) ||
+  /^\d{1,3}(\.\d{1,3}){3}\b/.test(t);
+
+const isTextLike = (t) => {
+  const s = t.replace(/\s+/g, " ").trim();
+  if (s.length < 3 || !hasLetters(s)) return false;
+  if (/[a-z0-9-]+\.[a-z]{2,}/i.test(s) || /:\/\//.test(s) || /\/[a-z0-9]/i.test(s)) return true;
+  return s.length >= 5 && /^[a-z0-9._/:?=&%#-]+$/i.test(s.replace(/\s+/g, ""));
+};
 
 function extractSegments(blocks, r, scale) {
   const out = [];
@@ -634,23 +759,24 @@ function extractSegments(blocks, r, scale) {
     for (const par of block.paragraphs || []) {
       for (const line of par.lines || []) {
         const words = (line.words || [])
-        .filter((w) => w.text && w.text.trim() && w.confidence >= OCR_MIN_CONF)
-        .map((w) => ({ text: w.text.trim(), ...conv(w.bbox) }))
-        .filter((w) => !isJunkWord(w))
-        .sort((a, b) => a.x1 - b.x1);
+          .filter((w) => w.text && w.text.trim() && w.confidence >= OCR_MIN_CONF)
+          .map((w) => ({ text: w.text.trim(), ...conv(w.bbox) }))
+          .filter((w) => !isJunkWord(w))
+          .sort((a, b) => a.x1 - b.x1);
         if (!words.length) continue;
         const heights = words.map((w) => w.y2 - w.y1).sort((a, b) => a - b);
-        const lineH = heights[heights.length >> 1];
+        const lineH = heights[heights.length >> 1] || 12;
         let group = [words[0]];
         const flush = () => {
           const b = group.reduce((acc, w) => union(acc, w));
           const text = group.map((w) => w.text).join(" ");
-          if (b.y2 - b.y1 >= 4 && b.x2 - b.x1 >= 2 && isUrlLike(text)) {
+          const bw = b.x2 - b.x1, bh = b.y2 - b.y1;
+          if (bw >= 8 && bh >= 6 && bw >= bh * 1.2 && (isTextLike(text) || isUrlLike(text))) {
             out.push({ x0: b.x1, y0: b.y1, x1: b.x2, y1: b.y2, text });
           }
         };
         for (let i = 1; i < words.length; i++) {
-          if (words[i].x1 - group[group.length - 1].x2 > lineH * 1.2) { flush(); group = []; }
+          if (words[i].x1 - group[group.length - 1].x2 > lineH * 1.4) { flush(); group = []; }
           group.push(words[i]);
         }
         flush();
@@ -679,22 +805,31 @@ async function startOcr({ fullOnly = false } = {}) {
     const worker = await getOcrWorker();
     if (run !== ocrRun) return;
     const W = imgCanvas.width, H = imgCanvas.height;
-    const scale = W <= 2000 ? 2 : 1;
-    const passes = [];
+
     const topH = Math.min(H, Math.max(OCR_TOP_MIN, Math.round(H * OCR_TOP)));
-    if (!fullOnly && topH < H) passes.push({ name: "toolbar", r: { x: 0, y: 0, w: W, h: topH } });
-    passes.push({ name: "page", r: { x: 0, y: 0, w: W, h: H } });
-    
+    const scaleTop = (W * 2 <= 2200) ? 2 : Math.max(1, 2200 / W);
+    const scaleFull = (W > 1800) ? 1800 / W : 1;
+
+    const passes = [];
+    if (!fullOnly && topH < H) passes.push({ name: "toolbar", r: { x: 0, y: 0, w: W, h: topH }, scale: scaleTop });
+    passes.push({ name: "page", r: { x: 0, y: 0, w: W, h: H }, scale: scaleFull });
+
     for (const pass of passes) {
       ocrPhase = pass.name;
-      const input = ocrInput(pass.r, scale);
+      const input = ocrInput(pass.r, pass.scale);
       const { data } = await worker.recognize(input, {}, { text: false, blocks: true });
-      if (run !== ocrRun) return; 
-      const added = mergeSegments(extractSegments(data.blocks, pass.r, scale));
+      if (run !== ocrRun) return;
+      const added = mergeSegments(extractSegments(data.blocks, pass.r, pass.scale));
+      console.log(`[ocr] ${pass.name}: +${added} text boxes (total ${segments.length})`);
       drawOverlay();
     }
     ocrDone = true;
     setOcrStatus(`${segments.length} text boxes found`);
+    if (segments.length === 0) {
+      setStatus("No text detected automatically. Drag a box over the URL bar by hand.", true);
+    } else {
+      setStatus("OCR done. Click the URL text to edit, or drag a box.");
+    }
   } catch (e) {
     if (run !== ocrRun) return;
     console.error("[ocr]", e);
